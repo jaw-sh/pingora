@@ -51,6 +51,7 @@ pub struct Service<A> {
     /// The number of preferred threads. `None` to follow global setting.
     pub threads: Option<usize>,
     runtime_opts_override: Option<RuntimeOptsOverride>,
+    handshake_timeout: Duration,
     #[cfg(feature = "connection_filter")]
     connection_filter: Arc<dyn ConnectionFilter>,
 }
@@ -64,6 +65,7 @@ impl<A> Service<A> {
             app_logic: Some(app_logic),
             threads: None,
             runtime_opts_override: None,
+            handshake_timeout: Duration::from_secs(60),
             #[cfg(feature = "connection_filter")]
             connection_filter: Arc::new(AcceptAllFilter),
         }
@@ -78,9 +80,16 @@ impl<A> Service<A> {
             app_logic: Some(app_logic),
             threads: None,
             runtime_opts_override: None,
+            handshake_timeout: Duration::from_secs(60),
             #[cfg(feature = "connection_filter")]
             connection_filter: Arc::new(AcceptAllFilter),
         }
+    }
+
+    /// Bound the entire downstream handshake, including any pre-TLS callback.
+    /// Defaults to 60 seconds. A zero duration rejects pending handshakes immediately.
+    pub fn set_handshake_timeout(&mut self, timeout: Duration) {
+        self.handshake_timeout = timeout;
     }
 
     /// Set a runtime options override for this service.
@@ -203,6 +212,7 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
         app_logic: Arc<A>,
         mut stack: TransportStack,
         mut shutdown: ShutdownWatch,
+        handshake_timeout: Duration,
     ) {
         // the accept loop, until the system is shutting down
         loop {
@@ -231,7 +241,7 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
                     let shutdown = shutdown.clone();
                     current_handle().spawn(async move {
                         let peer_addr = io.peer_addr();
-                        match timeout(Duration::from_secs(60), io.handshake()).await {
+                        match timeout(handshake_timeout, io.handshake()).await {
                             Ok(handshake) => {
                                 match handshake {
                                     Ok(io) => Self::handle_event(io, app, shutdown).await,
@@ -300,6 +310,7 @@ impl<A: ServerApp + Send + Sync + 'static> ServiceTrait for Service<A> {
 
         let mut handlers = Vec::new();
 
+        let handshake_timeout = self.handshake_timeout;
         endpoints.into_iter().for_each(|endpoint| {
             for _ in 0..listeners_per_fd {
                 let shutdown = shutdown.clone();
@@ -307,7 +318,7 @@ impl<A: ServerApp + Send + Sync + 'static> ServiceTrait for Service<A> {
                 let endpoint = endpoint.clone();
 
                 let jh = runtime.spawn(async move {
-                    Self::run_endpoint(my_app_logic, endpoint, shutdown).await;
+                    Self::run_endpoint(my_app_logic, endpoint, shutdown, handshake_timeout).await;
                 });
 
                 handlers.push(jh);
@@ -335,5 +346,88 @@ impl<A: ServerApp + Send + Sync + 'static> ServiceTrait for Service<A> {
 
     fn listen_addresses(&self) -> Option<Vec<String>> {
         Some(self.listeners.addresses())
+    }
+}
+
+#[cfg(all(test, feature = "openssl"))]
+mod tests {
+    use super::*;
+    use crate::listeners::PreTlsProcess;
+    use crate::protocols::l4::stream::Stream as L4Stream;
+    use tokio::io::AsyncReadExt;
+
+    struct RejectApp;
+
+    #[async_trait]
+    impl ServerApp for RejectApp {
+        async fn process_new(
+            self: &Arc<Self>,
+            _session: Stream,
+            _shutdown: &ShutdownWatch,
+        ) -> Option<Stream> {
+            panic!("an incomplete handshake must never reach the application");
+        }
+    }
+
+    struct StalledPrelude;
+
+    #[async_trait]
+    impl PreTlsProcess for StalledPrelude {
+        async fn process(&self, _stream: &mut L4Stream) -> Result<()> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_deadline_closes_tls_and_pre_tls_stalls() {
+        for stalled_prelude in [false, true] {
+            let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = reservation.local_addr().unwrap();
+            let mut service = Service::new("deadline-test".into(), RejectApp);
+            assert_eq!(service.handshake_timeout, Duration::from_secs(60));
+            service.set_handshake_timeout(Duration::from_millis(100));
+            service
+                .add_tls(
+                    &addr.to_string(),
+                    &format!("{}/tests/keys/server.crt", env!("CARGO_MANIFEST_DIR")),
+                    &format!("{}/tests/keys/key.pem", env!("CARGO_MANIFEST_DIR")),
+                )
+                .unwrap();
+            if stalled_prelude {
+                service
+                    .endpoints()
+                    .set_pre_tls_callback(Arc::new(StalledPrelude));
+            }
+            drop(reservation);
+            let (shutdown, watch) = tokio::sync::watch::channel(false);
+            let task = tokio::spawn(async move {
+                service
+                    .start_service(
+                        #[cfg(unix)]
+                        None,
+                        watch,
+                        1,
+                    )
+                    .await;
+            });
+            let mut client = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Ok(client) = tokio::net::TcpStream::connect(addr).await {
+                        break client;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let mut byte = [0];
+            let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut byte))
+                .await
+                .expect("configured handshake deadline did not close the socket")
+                .unwrap();
+            assert_eq!(read, 0);
+            shutdown.send(true).unwrap();
+            task.await.unwrap();
+        }
     }
 }
