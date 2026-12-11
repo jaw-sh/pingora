@@ -66,6 +66,9 @@ pub struct Bootstrap {
     upgrade: bool,
 
     upgrade_sock: String,
+    /// Maximum number of accept() retries when receiving fds from the old process.
+    /// See [`ServerConf::upgrade_sock_connect_accept_max_retries`].
+    upgrade_sock_connect_accept_max_retries: Option<usize>,
 
     execution_phase_watch: broadcast::Sender<ExecutionPhase>,
 
@@ -119,6 +122,7 @@ impl Bootstrap {
             test,
             upgrade,
             upgrade_sock,
+            upgrade_sock_connect_accept_max_retries: conf.upgrade_sock_connect_accept_max_retries,
             #[cfg(unix)]
             listen_fds: Arc::new(Mutex::new(Fds::new())),
             #[cfg(unix)]
@@ -247,7 +251,10 @@ impl Bootstrap {
         if upgrade {
             debug!("Trying to receive socks");
             let mut fds = Fds::new();
-            fds.get_from_sock(self.upgrade_sock.as_str())?;
+            fds.get_from_sock_with_retry(
+                self.upgrade_sock.as_str(),
+                self.upgrade_sock_connect_accept_max_retries,
+            )?;
             if let Some(expected) = &self.expected_listen_addrs {
                 Self::close_unclaimed_fds(&mut fds, expected);
             }
@@ -303,6 +310,9 @@ impl BackgroundService for BootstrapService {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
 
     // Both tests below cover table bookkeeping only and never reach a syscall,
     // so they use a placeholder rather than opening a socket. Opening one would
@@ -350,14 +360,27 @@ mod tests {
     fn expected_addresses_prune_already_loaded_fds() {
         let (execution_phase_watch, _) = broadcast::channel(1);
         let mut bootstrap = Bootstrap::new(&None, &ServerConf::default(), &execution_phase_watch);
-        let keep_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-        let drop_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-        assert!(keep_fd >= 0 && drop_fd >= 0);
+
+        // Closure is observed by reading the other end of a socket pair, which
+        // reports end-of-file exactly when its peer is gone. Checking the
+        // descriptor *number* would be racy: numbers are process-wide and
+        // reassigned lowest-free-first, so a concurrent test in this binary can
+        // be handed the number just closed and make it valid again first.
+        // Observing ends are non-blocking, so a descriptor that wrongly stayed
+        // open fails an assertion rather than hanging.
+        //
+        // A second owning handle would turn a wrongly closed descriptor into an
+        // I/O safety abort of the whole binary, so `Fds` gets raw numbers.
+        let (mut keep_peer, keep_local) = UnixStream::pair().unwrap();
+        let (mut drop_peer, drop_local) = UnixStream::pair().unwrap();
+        keep_peer.set_nonblocking(true).unwrap();
+        drop_peer.set_nonblocking(true).unwrap();
+        let keep_fd = keep_local.into_raw_fd();
 
         {
             let mut fds = bootstrap.listen_fds.lock();
             fds.add("127.0.0.1:80".to_string(), keep_fd);
-            fds.add("127.0.0.1:9090".to_string(), drop_fd);
+            fds.add("127.0.0.1:9090".to_string(), drop_local.into_raw_fd());
         }
 
         bootstrap.set_expected_listen_addrs(["127.0.0.1:80".to_string()].into_iter().collect());
@@ -366,8 +389,51 @@ mod tests {
         assert_eq!(*fds.get("127.0.0.1:80").unwrap(), keep_fd);
         assert!(fds.get("127.0.0.1:9090").is_none());
         drop(fds);
-        assert_eq!(unsafe { libc::fcntl(drop_fd, libc::F_GETFD) }, -1);
-        assert_ne!(unsafe { libc::fcntl(keep_fd, libc::F_GETFD) }, -1);
-        unsafe { libc::close(keep_fd) };
+        assert!(
+            matches!(drop_peer.read(&mut [0u8; 1]), Ok(0)),
+            "the pruned descriptor was not closed"
+        );
+        assert!(
+            matches!(keep_peer.read(&mut [0u8; 1]), Err(e) if e.kind() == ErrorKind::WouldBlock),
+            "the expected descriptor was closed"
+        );
+
+        // `Fds` does not close on drop.
+        // SAFETY: asserted open just above, and no other owner remains.
+        drop(unsafe { OwnedFd::from_raw_fd(keep_fd) });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn load_fds_uses_configured_upgrade_sock_max_retries() {
+        use std::time::Instant;
+
+        let (execution_phase_watch, _) = broadcast::channel(1);
+        let conf = ServerConf {
+            upgrade_sock: "/tmp/pingora_test_bootstrap_retry.sock".to_string(),
+            upgrade_sock_connect_accept_max_retries: Some(0),
+            ..Default::default()
+        };
+        let mut bootstrap = Bootstrap::new(&None, &conf, &execution_phase_watch);
+
+        // Nothing sends to the upgrade sock, so accept() retries until max_retries is hit.
+        // The accept loop waits one RETRY_INTERVAL (1 second) beyond the configured count, so
+        // 0 retries takes about 1 second and the default of 5 retries takes about 6 seconds.
+        let start = Instant::now();
+        let result = bootstrap.load_fds(true);
+        let elapsed = start.elapsed();
+
+        assert!(result.is_err());
+        assert!(bootstrap.listen_fds.lock().is_empty());
+        assert!(
+            elapsed.as_secs() >= 1,
+            "Expected at least 1 second, got {:?}",
+            elapsed
+        );
+        assert!(
+            elapsed.as_secs() < 4,
+            "Expected less than 4 seconds, got {:?}",
+            elapsed
+        );
     }
 }

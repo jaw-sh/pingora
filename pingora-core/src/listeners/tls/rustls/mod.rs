@@ -225,7 +225,38 @@ impl TlsSettings {
 }
 
 impl Acceptor {
+    /// Build an `Acceptor` from a runtime-constructed rustls [`ServerConfig`],
+    /// rather than from certificate/key files.
+    ///
+    /// This supports configurations whose key material does not live in files
+    /// on disk, e.g. certificates fetched from a secrets manager. The
+    /// resulting `Acceptor` accepts TLS connections via
+    /// [`Self::tls_handshake`] exactly as one built by [`TlsSettings::build`]
+    /// with no handshake offload configured.
+    pub fn from_server_config(config: Arc<ServerConfig>) -> Self {
+        Self {
+            acceptor: RusTlsAcceptor::from(config),
+            callbacks: None,
+            offload: None,
+        }
+    }
+
     pub async fn tls_handshake<S: IO + 'static>(&self, stream: S) -> Result<TlsStream<S>> {
+        self.tls_handshake_checked(stream, |_| Ok(())).await
+    }
+
+    /// Run [`Self::tls_handshake`]. If a TLS offload thread runs the handshake, `check` runs
+    /// first on that thread, and an error from it is returned instead of starting the handshake.
+    /// Otherwise `check` is not called.
+    pub(crate) async fn tls_handshake_checked<S, E>(
+        &self,
+        stream: S,
+        check: impl FnOnce(&S) -> Result<(), E> + Send + 'static,
+    ) -> Result<TlsStream<S>, E>
+    where
+        S: IO + 'static,
+        E: From<Box<Error>> + Send + 'static,
+    {
         debug!("new tls session");
         if let Some(offload) = self.offload.as_ref() {
             // Clone without offload to prevent recursive offloading on the worker runtime.
@@ -235,20 +266,75 @@ impl Acceptor {
                 offload: None,
             };
             let callbacks = self.callbacks.clone();
-            let rt = offload.get_runtime(stream.id() as u64);
-            rt.spawn(async move {
-                if let Some(cb) = callbacks.as_ref() {
-                    handshake_with_callback(&acceptor, stream, cb.as_ref()).await
-                } else {
-                    handshake(&acceptor, stream).await
-                }
-            })
-            .await
-            .or_err(InternalError, "TLS offload runtime failure")?
+            offload
+                .spawn_abort_on_drop(stream.id() as u64, async move {
+                    check(&stream)?;
+                    let stream = if let Some(cb) = callbacks.as_ref() {
+                        handshake_with_callback(&acceptor, stream, cb.as_ref()).await?
+                    } else {
+                        handshake(&acceptor, stream).await?
+                    };
+                    Ok::<_, E>(stream)
+                })
+                .await
+                .or_err(InternalError, "TLS offload runtime failure")?
         } else if let Some(cb) = self.callbacks.as_ref() {
-            handshake_with_callback(self, stream, cb.as_ref()).await
+            Ok(handshake_with_callback(self, stream, cb.as_ref()).await?)
         } else {
-            handshake(self, stream).await
+            Ok(handshake(self, stream).await?)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocols::l4::stream::Stream as L4Stream;
+    use pingora_rustls::load_certs_and_key_files;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn test_from_server_config_handshake() {
+        // Build a rustls ServerConfig by hand, as a server whose key material
+        // arrives in memory (e.g. from a secrets manager) would. The fixture
+        // files stand in for that material here.
+        pingora_rustls::install_default_crypto_provider();
+        let cert_path = format!("{}/tests/keys/server.crt", env!("CARGO_MANIFEST_DIR"));
+        let key_path = format!("{}/tests/keys/key.pem", env!("CARGO_MANIFEST_DIR"));
+        let (certs, key) = load_certs_and_key_files(&cert_path, &key_path)
+            .unwrap()
+            .unwrap();
+        let config =
+            ServerConfig::builder_with_protocol_versions(&[&version::TLS12, &version::TLS13])
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap();
+        let acceptor = Acceptor::from_server_config(Arc::new(config));
+
+        // Accept a plain TCP connection and drive the TLS handshake directly
+        // through the Acceptor, with no TlsSettings (and no cert/key files)
+        // involved.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (tcp_stream, _) = listener.accept().await.unwrap();
+            let stream: L4Stream = tcp_stream.into();
+            let mut tls_stream = acceptor.tls_handshake(stream).await.unwrap();
+            let mut buf = [0; 1024];
+            let _ = tls_stream.read(&mut buf).await.unwrap();
+            tls_stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")
+                .await
+                .unwrap();
+            tls_stream.flush().await.unwrap();
+        });
+
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+        let res = client.get(format!("https://{addr}")).send().await.unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
     }
 }

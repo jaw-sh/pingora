@@ -23,8 +23,10 @@ use crate::listeners::tls::TlsSettings;
 #[cfg(feature = "connection_filter")]
 use crate::listeners::AcceptAllFilter;
 use crate::listeners::{
-    ConnectionFilter, ListenerConfig, Listeners, ServerAddress, TcpSocketOptions, TransportStack,
+    ConnectionFilter, HandshakeFailure, ListenerConfig, Listeners, ServerAddress, TcpSocketOptions,
+    TransportStack,
 };
+use crate::protocols::http::custom::server::Session as CustomServerSession;
 use crate::protocols::Stream;
 #[cfg(unix)]
 use crate::server::ListenFds;
@@ -35,61 +37,66 @@ use async_trait::async_trait;
 use log::{debug, error, info};
 use pingora_error::Result;
 use pingora_runtime::current_handle;
-use pingora_timeout::timeout;
 use std::fs::Permissions;
+use std::marker::PhantomData;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// Override the runtime options used to run a listening service.
 pub type RuntimeOptsOverride = Arc<dyn Fn(&RuntimeOpts) -> Option<RuntimeOpts> + Send + Sync>;
 
 /// The type of service that is associated with a list of listening endpoints and a particular application
-pub struct Service<A> {
+pub struct Service<A, DS = ()>
+where
+    DS: CustomServerSession,
+{
     name: String,
     listeners: Listeners,
     app_logic: Option<A>,
+    _custom_session: PhantomData<fn() -> DS>,
     /// The number of preferred threads. `None` to follow global setting.
     pub threads: Option<usize>,
     runtime_opts_override: Option<RuntimeOptsOverride>,
-    handshake_timeout: Duration,
+    runtime_group: Option<String>,
     #[cfg(feature = "connection_filter")]
     connection_filter: Arc<dyn ConnectionFilter>,
 }
 
-impl<A> Service<A> {
-    /// Create a new [`Service`] with the given application (see [`crate::apps`]).
-    pub fn new(name: String, app_logic: A) -> Self {
+impl<A, DS> Service<A, DS>
+where
+    DS: CustomServerSession,
+{
+    /// Create a new [`Service`] with a concrete custom downstream session type.
+    pub fn new_with_custom_session(name: String, app_logic: A) -> Self {
         Service {
             name,
             listeners: Listeners::new(),
             app_logic: Some(app_logic),
+            _custom_session: PhantomData,
             threads: None,
             runtime_opts_override: None,
-            handshake_timeout: Duration::from_secs(60),
+            runtime_group: None,
             #[cfg(feature = "connection_filter")]
             connection_filter: Arc::new(AcceptAllFilter),
         }
     }
 
-    /// Create a new [`Service`] with the given application (see [`crate::apps`]) and the given
-    /// [`Listeners`].
-    pub fn with_listeners(name: String, listeners: Listeners, app_logic: A) -> Self {
+    /// Create a new [`Service`] with listeners and a concrete custom downstream session type.
+    pub fn with_listeners_and_custom_session(
+        name: String,
+        listeners: Listeners,
+        app_logic: A,
+    ) -> Self {
         Service {
             name,
             listeners,
             app_logic: Some(app_logic),
+            _custom_session: PhantomData,
             threads: None,
             runtime_opts_override: None,
-            handshake_timeout: Duration::from_secs(60),
+            runtime_group: None,
             #[cfg(feature = "connection_filter")]
             connection_filter: Arc::new(AcceptAllFilter),
         }
-    }
-
-    /// Bound the entire downstream handshake, including any pre-TLS callback.
-    /// Defaults to 60 seconds. A zero duration rejects pending handshakes immediately.
-    pub fn set_handshake_timeout(&mut self, timeout: Duration) {
-        self.handshake_timeout = timeout;
     }
 
     /// Set a runtime options override for this service.
@@ -97,6 +104,14 @@ impl<A> Service<A> {
     /// Returning [`None`] from the override uses the global runtime options.
     pub fn set_runtime_opts_override(&mut self, override_fn: RuntimeOptsOverride) {
         self.runtime_opts_override = Some(override_fn);
+    }
+
+    /// Run this service in the named runtime group.
+    ///
+    /// Services in the same group share one runtime. See
+    /// [`ServiceWithDependents::runtime_group`](crate::services::ServiceWithDependents::runtime_group).
+    pub fn set_runtime_group(&mut self, group: impl Into<String>) {
+        self.runtime_group = Some(group.into());
     }
 
     /// Set a custom connection filter for this service.
@@ -196,7 +211,24 @@ impl<A> Service<A> {
     }
 }
 
-impl<A: ServerApp + Send + Sync + 'static> Service<A> {
+impl<A> Service<A, ()> {
+    /// Create a new [`Service`] with the given application (see [`crate::apps`]).
+    pub fn new(name: String, app_logic: A) -> Self {
+        Self::new_with_custom_session(name, app_logic)
+    }
+
+    /// Create a new [`Service`] with the given application (see [`crate::apps`]) and the given
+    /// [`Listeners`].
+    pub fn with_listeners(name: String, listeners: Listeners, app_logic: A) -> Self {
+        Self::with_listeners_and_custom_session(name, listeners, app_logic)
+    }
+}
+
+impl<A, DS> Service<A, DS>
+where
+    A: ServerApp<DS> + Send + Sync + 'static,
+    DS: CustomServerSession,
+{
     pub async fn handle_event(event: Stream, app_logic: Arc<A>, shutdown: ShutdownWatch) {
         debug!("new event!");
         let mut reuse_event = app_logic.process_new(event, &shutdown).await;
@@ -212,7 +244,6 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
         app_logic: Arc<A>,
         mut stack: TransportStack,
         mut shutdown: ShutdownWatch,
-        handshake_timeout: Duration,
     ) {
         // the accept loop, until the system is shutting down
         loop {
@@ -237,25 +268,30 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
             };
             match new_io {
                 Ok(io) => {
+                    // At one of the endpoint's limits: the connection is already closed.
+                    let Some(io) = stack.admit(io) else {
+                        continue;
+                    };
                     let app = app_logic.clone();
                     let shutdown = shutdown.clone();
                     current_handle().spawn(async move {
                         let peer_addr = io.peer_addr();
-                        match timeout(handshake_timeout, io.handshake()).await {
-                            Ok(handshake) => {
-                                match handshake {
-                                    Ok(io) => Self::handle_event(io, app, shutdown).await,
-                                    Err(e) => {
-                                        // TODO: Maybe IOApp trait needs a fn to handle/filter out this error
-                                        if let Some(addr) = peer_addr {
-                                            error!("Downstream handshake error from {}: {e}", addr);
-                                        } else {
-                                            error!("Downstream handshake error: {e}");
-                                        }
-                                    }
+                        match io.handshake_with_limits().await {
+                            Ok(io) => Self::handle_event(io, app, shutdown).await,
+                            Err(HandshakeFailure::Skipped(reason)) => {
+                                debug!(
+                                    "Closed a downstream connection before its handshake: {reason}"
+                                );
+                            }
+                            Err(HandshakeFailure::Error(e)) => {
+                                // TODO: Maybe IOApp trait needs a fn to handle/filter out this error
+                                if let Some(addr) = peer_addr {
+                                    error!("Downstream handshake error from {}: {e}", addr);
+                                } else {
+                                    error!("Downstream handshake error: {e}");
                                 }
                             }
-                            Err(_) => {
+                            Err(HandshakeFailure::TimedOut) => {
                                 error!("Downstream handshake timeout");
                             }
                         }
@@ -285,7 +321,11 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
 }
 
 #[async_trait]
-impl<A: ServerApp + Send + Sync + 'static> ServiceTrait for Service<A> {
+impl<A, DS> ServiceTrait for Service<A, DS>
+where
+    A: ServerApp<DS> + Send + Sync + 'static,
+    DS: CustomServerSession,
+{
     async fn start_service(
         &mut self,
         #[cfg(unix)] fds: Option<ListenFds>,
@@ -310,7 +350,6 @@ impl<A: ServerApp + Send + Sync + 'static> ServiceTrait for Service<A> {
 
         let mut handlers = Vec::new();
 
-        let handshake_timeout = self.handshake_timeout;
         endpoints.into_iter().for_each(|endpoint| {
             for _ in 0..listeners_per_fd {
                 let shutdown = shutdown.clone();
@@ -318,7 +357,7 @@ impl<A: ServerApp + Send + Sync + 'static> ServiceTrait for Service<A> {
                 let endpoint = endpoint.clone();
 
                 let jh = runtime.spawn(async move {
-                    Self::run_endpoint(my_app_logic, endpoint, shutdown, handshake_timeout).await;
+                    Self::run_endpoint(my_app_logic, endpoint, shutdown).await;
                 });
 
                 handlers.push(jh);
@@ -344,90 +383,242 @@ impl<A: ServerApp + Send + Sync + 'static> ServiceTrait for Service<A> {
             .and_then(|override_fn| override_fn(global))
     }
 
+    fn runtime_group(&self) -> Option<&str> {
+        self.runtime_group.as_deref()
+    }
+
     fn listen_addresses(&self) -> Option<Vec<String>> {
         Some(self.listeners.addresses())
     }
 }
 
-#[cfg(all(test, feature = "openssl"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::listeners::PreTlsProcess;
-    use crate::protocols::l4::stream::Stream as L4Stream;
-    use tokio::io::AsyncReadExt;
+    use crate::listeners::{AcceptLimits, AcceptStats};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
 
-    struct RejectApp;
+    /// Keeps each connection until its client sends a byte, then closes it.
+    struct HoldUntilByte;
 
     #[async_trait]
-    impl ServerApp for RejectApp {
+    impl ServerApp for HoldUntilByte {
         async fn process_new(
             self: &Arc<Self>,
-            _session: Stream,
+            mut session: Stream,
             _shutdown: &ShutdownWatch,
         ) -> Option<Stream> {
-            panic!("an incomplete handshake must never reach the application");
+            let mut buf = [0; 1];
+            let _ = session.read(&mut buf).await;
+            None
         }
     }
 
-    struct StalledPrelude;
+    /// Sends each connection to the test and returns at once, like an application that serves
+    /// connections on tasks of its own.
+    struct HandOff(tokio::sync::mpsc::UnboundedSender<Stream>);
 
     #[async_trait]
-    impl PreTlsProcess for StalledPrelude {
-        async fn process(&self, _stream: &mut L4Stream) -> Result<()> {
-            std::future::pending().await
+    impl ServerApp for HandOff {
+        async fn process_new(
+            self: &Arc<Self>,
+            session: Stream,
+            _shutdown: &ShutdownWatch,
+        ) -> Option<Stream> {
+            let _ = self.0.send(session);
+            None
         }
+    }
+
+    /// An endpoint that keeps at most one connection open.
+    async fn build_one_connection_endpoint(stats: &Arc<AcceptStats>) -> TransportStack {
+        let mut listeners = Listeners::new();
+        listeners.add_listener(
+            ListenerConfig::tcp("127.0.0.1:0").accept_limits(AcceptLimits {
+                max_connections: Some(1),
+                stats: Some(stats.clone()),
+                ..Default::default()
+            }),
+        );
+        listeners
+            .build(
+                #[cfg(unix)]
+                None,
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+    }
+
+    async fn wait_for(what: &str, cond: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for {what}");
     }
 
     #[tokio::test]
-    async fn configured_deadline_closes_tls_and_pre_tls_stalls() {
-        for stalled_prelude in [false, true] {
-            let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = reservation.local_addr().unwrap();
-            let mut service = Service::new("deadline-test".into(), RejectApp);
-            assert_eq!(service.handshake_timeout, Duration::from_secs(60));
-            service.set_handshake_timeout(Duration::from_millis(100));
-            service
-                .add_tls(
-                    &addr.to_string(),
+    async fn test_connection_limit_holds_until_the_session_ends() {
+        let stats = Arc::new(AcceptStats::default());
+        let stack = build_one_connection_endpoint(&stats).await;
+        let addr = stack.local_addr().unwrap();
+        let (shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let endpoint = tokio::spawn(Service::<HoldUntilByte>::run_endpoint(
+            Arc::new(HoldUntilByte),
+            stack,
+            shutdown,
+        ));
+
+        let mut first = TcpStream::connect(addr).await.unwrap();
+        wait_for("the first session", || {
+            stats.pending_handshakes() == 0 && stats.open_connections() == 1
+        })
+        .await;
+
+        // The session is still running, so the second connection is over the limit.
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0; 1];
+        assert!(matches!(second.read(&mut buf).await, Ok(0) | Err(_)));
+        assert_eq!(stats.closed_at_connection_limit(), 1);
+
+        // Ending the session frees the slot.
+        first.write_all(b"x").await.unwrap();
+        wait_for("the first session to end", || stats.open_connections() == 0).await;
+        let _third = TcpStream::connect(addr).await.unwrap();
+        wait_for("the third session", || stats.open_connections() == 1).await;
+        assert_eq!(stats.closed_at_connection_limit(), 1);
+
+        shutdown_tx.send(true).unwrap();
+        endpoint.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_connection_limit_holds_while_the_app_keeps_the_stream() {
+        let stats = Arc::new(AcceptStats::default());
+        let stack = build_one_connection_endpoint(&stats).await;
+        let addr = stack.local_addr().unwrap();
+        let (shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let (streams_tx, mut streams) = tokio::sync::mpsc::unbounded_channel();
+        let endpoint = tokio::spawn(Service::<HandOff>::run_endpoint(
+            Arc::new(HandOff(streams_tx)),
+            stack,
+            shutdown,
+        ));
+
+        let _first = TcpStream::connect(addr).await.unwrap();
+        let held = streams.recv().await.unwrap();
+        // `process_new` has returned, but the stream is still open, so it still counts.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(stats.open_connections(), 1);
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0; 1];
+        assert!(matches!(second.read(&mut buf).await, Ok(0) | Err(_)));
+        assert_eq!(stats.closed_at_connection_limit(), 1);
+
+        // Dropping the stream frees the slot.
+        drop(held);
+        assert_eq!(stats.open_connections(), 0);
+        let _third = TcpStream::connect(addr).await.unwrap();
+        let _held = streams.recv().await.unwrap();
+        assert_eq!(stats.open_connections(), 1);
+        assert_eq!(stats.closed_at_connection_limit(), 1);
+
+        shutdown_tx.send(true).unwrap();
+        endpoint.await.unwrap();
+    }
+
+    /// The endpoint's `AcceptLimits::handshake_timeout` bounds the whole downstream handshake:
+    /// a stalled TLS handshake and a stalled pre-TLS callback are both closed at the deadline.
+    #[cfg(feature = "openssl")]
+    mod handshake_deadline {
+        use super::*;
+        use crate::listeners::tls::TlsSettings;
+        use crate::listeners::PreTlsProcess;
+        use crate::protocols::l4::stream::Stream as L4Stream;
+        use std::time::Duration;
+
+        struct RejectApp;
+
+        #[async_trait]
+        impl ServerApp for RejectApp {
+            async fn process_new(
+                self: &Arc<Self>,
+                _session: Stream,
+                _shutdown: &ShutdownWatch,
+            ) -> Option<Stream> {
+                panic!("an incomplete handshake must never reach the application");
+            }
+        }
+
+        struct StalledPrelude;
+
+        #[async_trait]
+        impl PreTlsProcess for StalledPrelude {
+            async fn process(&self, _stream: &mut L4Stream) -> Result<()> {
+                std::future::pending().await
+            }
+        }
+
+        #[tokio::test]
+        async fn configured_deadline_closes_tls_and_pre_tls_stalls() {
+            for stalled_prelude in [false, true] {
+                let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = reservation.local_addr().unwrap();
+                let mut service = Service::new("deadline-test".into(), RejectApp);
+                let tls = TlsSettings::intermediate(
                     &format!("{}/tests/keys/server.crt", env!("CARGO_MANIFEST_DIR")),
                     &format!("{}/tests/keys/key.pem", env!("CARGO_MANIFEST_DIR")),
                 )
                 .unwrap();
-            if stalled_prelude {
-                service
-                    .endpoints()
-                    .set_pre_tls_callback(Arc::new(StalledPrelude));
-            }
-            drop(reservation);
-            let (shutdown, watch) = tokio::sync::watch::channel(false);
-            let task = tokio::spawn(async move {
-                service
-                    .start_service(
-                        #[cfg(unix)]
-                        None,
-                        watch,
-                        1,
-                    )
-                    .await;
-            });
-            let mut client = tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    if let Ok(client) = tokio::net::TcpStream::connect(addr).await {
-                        break client;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                service.add_listener(
+                    ListenerConfig::tcp(addr.to_string())
+                        .tls(tls)
+                        .accept_limits(AcceptLimits {
+                            handshake_timeout: Duration::from_millis(100),
+                            ..Default::default()
+                        }),
+                );
+                if stalled_prelude {
+                    service
+                        .endpoints()
+                        .set_pre_tls_callback(Arc::new(StalledPrelude));
                 }
-            })
-            .await
-            .unwrap();
-            let mut byte = [0];
-            let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut byte))
+                drop(reservation);
+                let (shutdown, watch) = tokio::sync::watch::channel(false);
+                let task = tokio::spawn(async move {
+                    service
+                        .start_service(
+                            #[cfg(unix)]
+                            None,
+                            watch,
+                            1,
+                        )
+                        .await;
+                });
+                let mut client = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        if let Ok(client) = TcpStream::connect(addr).await {
+                            break client;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
                 .await
-                .expect("configured handshake deadline did not close the socket")
                 .unwrap();
-            assert_eq!(read, 0);
-            shutdown.send(true).unwrap();
-            task.await.unwrap();
+                let mut byte = [0];
+                let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut byte))
+                    .await
+                    .expect("configured handshake deadline did not close the socket")
+                    .unwrap();
+                assert_eq!(read, 0);
+                shutdown.send(true).unwrap();
+                task.await.unwrap();
+            }
         }
     }
 }
