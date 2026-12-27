@@ -62,6 +62,10 @@ const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 100;
 // different tolerance for malformed stream rejections.
 const MAX_MALFORMED_STREAMS_PER_CONN: usize = 32;
 
+/// Default limit on how long a request body read may wait for data, same as HTTP/1.
+/// Override it with [`HttpSession::set_read_timeout`].
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Build [`H2Options`] with bounded defaults for received requests.
 ///
 /// Use this as the starting point when customizing options to retain the default
@@ -289,6 +293,8 @@ pub struct HttpSession {
     /// The timeout is reset on every write. This is not a timeout on the overall duration of the
     /// response.
     pub write_timeout: Option<Duration>,
+    // How long to wait for the next piece of the request body
+    read_timeout: Option<Duration>,
     // How long to wait when draining (discarding) request body
     total_drain_timeout: Option<Duration>,
 }
@@ -507,6 +513,7 @@ impl HttpSession {
             retry_buffer: None,
             digest,
             write_timeout: None,
+            read_timeout: Some(DEFAULT_READ_TIMEOUT),
             total_drain_timeout: None,
         })))
     }
@@ -528,9 +535,24 @@ impl HttpSession {
     }
 
     /// Read request body bytes. `None` when there is no more body to read.
+    ///
+    /// Fails with [`ErrorType::ReadTimedout`] when the client sends nothing for the read timeout.
+    /// The stream stays usable, so that an error response can still be sent on it.
     pub async fn read_body_bytes(&mut self) -> Result<Option<Bytes>> {
-        // TODO: timeout
-        let data = self.request_body_reader.data().await.transpose().or_err(
+        let read = self.request_body_reader.data();
+        let data = match self.read_timeout {
+            Some(t) => match timeout(t, read).await {
+                Ok(data) => data,
+                Err(_) => {
+                    return Error::e_explain(
+                        ErrorType::ReadTimedout,
+                        format!("reading body, timeout: {t:?}"),
+                    )
+                }
+            },
+            None => read.await,
+        };
+        let data = data.transpose().or_err(
             ErrorType::ReadError,
             "while reading downstream request body",
         )?;
@@ -594,6 +616,17 @@ impl HttpSession {
             },
             None => self.do_drain_request_body().await,
         }
+    }
+
+    /// Sets the downstream read timeout. This will trigger if the client sends no request body
+    /// for `timeout` while it is being read. The default is 60 seconds, as for HTTP/1.
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.read_timeout = timeout;
+    }
+
+    /// Get the read timeout.
+    pub fn get_read_timeout(&self) -> Option<Duration> {
+        self.read_timeout
     }
 
     /// Sets the downstream write timeout. This will trigger if we're unable
@@ -1012,6 +1045,7 @@ mod test {
     use super::*;
     use bytes::Bytes;
     use futures::SinkExt;
+    use h2::client::ResponseFuture;
     use h2::frame::{Frame, Headers, Pseudo, Reset, Settings};
     use http::{HeaderValue, Method, Request, Uri};
     use tokio::io::{duplex, AsyncWriteExt, DuplexStream};
@@ -1217,6 +1251,54 @@ mod test {
             "/test",
             &["host.example", "host.example"]
         )));
+    }
+
+    /// Start an upload without finishing it. Returns the server session and the client's side.
+    async fn unfinished_upload() -> (HttpSession, ResponseFuture, h2::SendStream<Bytes>) {
+        let (client, server) = duplex(65536);
+        let (h2, connection) = h2::client::handshake(client).await.unwrap();
+        tokio::spawn(connection);
+        let request = Request::post("https://authority.example/upload")
+            .body(())
+            .unwrap();
+        let mut h2 = h2.ready().await.unwrap();
+        let (response, body) = h2.send_request(request, false).unwrap();
+
+        let mut connection = handshake(Box::new(server), None).await.unwrap();
+        let accepted = HttpSession::from_h2_conn(&mut connection, Arc::new(Digest::default()));
+        let Ok(Some(H2Accept::Session(session))) = accepted.await else {
+            panic!("expected a session");
+        };
+        // Drive the connection, keeping the client able to open streams.
+        tokio::spawn(async move {
+            let _h2 = h2;
+            while let Some(Ok(_)) = connection.accept().await {}
+        });
+        (session, response, body)
+    }
+
+    #[tokio::test]
+    async fn test_server_ends_a_silent_upload() {
+        let (session, response, mut body) = unfinished_upload().await;
+        let mut session = crate::protocols::http::ServerSession::new_http2(session);
+        assert_eq!(session.get_read_timeout(), Some(DEFAULT_READ_TIMEOUT));
+        session.set_read_timeout(Some(Duration::from_millis(50)));
+
+        body.send_data(Bytes::from_static(b"part"), false).unwrap();
+        let part = session.read_request_body().await.unwrap();
+        assert_eq!(part.as_deref(), Some(&b"part"[..]));
+        let silent = session.read_request_body().await.unwrap_err();
+        assert_eq!(silent.etype(), &ErrorType::ReadTimedout);
+
+        // The client still gets a response and its upload is cancelled.
+        session.respond_error(408).await.unwrap();
+        let answer = response.await.unwrap();
+        assert_eq!(answer.status(), StatusCode::REQUEST_TIMEOUT);
+        drop(session);
+        let reset = std::future::poll_fn(|cx| body.poll_reset(cx))
+            .await
+            .unwrap();
+        assert_eq!(reset, h2::Reason::NO_ERROR);
     }
 
     #[tokio::test]
