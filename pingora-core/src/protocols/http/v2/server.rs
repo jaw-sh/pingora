@@ -745,7 +745,7 @@ impl HttpSession {
         }
         let Some(writer) = self.send_response_body.as_mut() else {
             return Err(Error::explain(
-                ErrorType::H2Error,
+                ErrorType::InternalError,
                 "try to send body before header is sent",
             ));
         };
@@ -766,7 +766,7 @@ impl HttpSession {
         }
         let Some(writer) = self.send_response_body.as_mut() else {
             return Err(Error::explain(
-                ErrorType::H2Error,
+                ErrorType::InternalError,
                 "try to send trailers before header is sent",
             ));
         };
@@ -1299,6 +1299,15 @@ mod test {
             .await
             .unwrap();
         assert_eq!(reset, h2::Reason::NO_ERROR);
+    }
+
+    #[tokio::test]
+    async fn test_a_misordered_write_is_no_h2_error() {
+        let (mut session, _response, _body) = unfinished_upload().await;
+        let error = session.write_body(Bytes::from_static(b"x"), true).await;
+        assert_eq!(error.unwrap_err().etype(), &ErrorType::InternalError);
+        let error = session.write_trailers(HeaderMap::new());
+        assert_eq!(error.unwrap_err().etype(), &ErrorType::InternalError);
     }
 
     #[tokio::test]
