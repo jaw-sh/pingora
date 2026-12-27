@@ -531,4 +531,94 @@ mod tests {
         shutdown_tx.send(true).unwrap();
         endpoint.await.unwrap();
     }
+
+    /// The endpoint's `AcceptLimits::handshake_timeout` bounds the whole downstream handshake:
+    /// a stalled TLS handshake and a stalled pre-TLS callback are both closed at the deadline.
+    #[cfg(feature = "openssl")]
+    mod handshake_deadline {
+        use super::*;
+        use crate::listeners::tls::TlsSettings;
+        use crate::listeners::PreTlsProcess;
+        use crate::protocols::l4::stream::Stream as L4Stream;
+        use std::time::Duration;
+
+        struct RejectApp;
+
+        #[async_trait]
+        impl ServerApp for RejectApp {
+            async fn process_new(
+                self: &Arc<Self>,
+                _session: Stream,
+                _shutdown: &ShutdownWatch,
+            ) -> Option<Stream> {
+                panic!("an incomplete handshake must never reach the application");
+            }
+        }
+
+        struct StalledPrelude;
+
+        #[async_trait]
+        impl PreTlsProcess for StalledPrelude {
+            async fn process(&self, _stream: &mut L4Stream) -> Result<()> {
+                std::future::pending().await
+            }
+        }
+
+        #[tokio::test]
+        async fn configured_deadline_closes_tls_and_pre_tls_stalls() {
+            for stalled_prelude in [false, true] {
+                let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = reservation.local_addr().unwrap();
+                let mut service = Service::new("deadline-test".into(), RejectApp);
+                let tls = TlsSettings::intermediate(
+                    &format!("{}/tests/keys/server.crt", env!("CARGO_MANIFEST_DIR")),
+                    &format!("{}/tests/keys/key.pem", env!("CARGO_MANIFEST_DIR")),
+                )
+                .unwrap();
+                service.add_listener(
+                    ListenerConfig::tcp(addr.to_string())
+                        .tls(tls)
+                        .accept_limits(AcceptLimits {
+                            handshake_timeout: Duration::from_millis(100),
+                            ..Default::default()
+                        }),
+                );
+                if stalled_prelude {
+                    service
+                        .endpoints()
+                        .set_pre_tls_callback(Arc::new(StalledPrelude));
+                }
+                drop(reservation);
+                let (shutdown, watch) = tokio::sync::watch::channel(false);
+                let task = tokio::spawn(async move {
+                    service
+                        .start_service(
+                            #[cfg(unix)]
+                            None,
+                            watch,
+                            1,
+                        )
+                        .await;
+                });
+                let mut client = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        if let Ok(client) = TcpStream::connect(addr).await {
+                            break client;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let mut byte = [0];
+                let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut byte))
+                    .await
+                    .expect("configured handshake deadline did not close the socket")
+                    .unwrap();
+                assert_eq!(read, 0);
+                shutdown.send(true).unwrap();
+                task.await.unwrap();
+            }
+        }
+    }
 }
