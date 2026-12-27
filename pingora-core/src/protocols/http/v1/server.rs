@@ -1418,8 +1418,16 @@ impl HttpSession {
 
     /// Close the connection abruptly. This allows to signal the client that the connection is closed
     /// before dropping [`HttpSession`]
+    ///
+    /// Pending data is flushed first, which can block on a client that isn't reading. If a write
+    /// timeout is set, it limits that wait. Dropping the session closes the connection either way.
     pub async fn shutdown(&mut self) {
-        let _ = self.underlying_stream.shutdown().await;
+        let limit = self.write_timeout(0);
+        let shutdown = self.underlying_stream.shutdown();
+        let _ = match limit {
+            Some(limit) => timeout(limit, shutdown).await.is_ok(),
+            None => shutdown.await.is_ok(),
+        };
     }
 
     /// Set the server keepalive timeout.
