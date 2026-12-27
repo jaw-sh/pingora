@@ -197,6 +197,13 @@ pub fn is_suspended_for_cert(error: &boring::ssl::Error) -> bool {
     error.code().as_raw() == boring_sys::SSL_ERROR_WANT_X509_LOOKUP
 }
 
+/// Whether the last, unfinished operation on `ssl` is waiting to read from the peer rather than to
+/// write to the transport. The error queue must have been empty before that operation.
+pub fn waits_for_peer(ssl: &SslRef) -> bool {
+    // SAFETY: `ssl` is a live SSL, which this only reads.
+    unsafe { boring_sys::SSL_get_error(ssl.as_ptr(), -1) == boring_sys::SSL_ERROR_WANT_READ }
+}
+
 #[allow(clippy::mut_from_ref)]
 /// Get a mutable SslRef ouf of SslRef. which is a missing functionality for certain SslStream
 /// # Safety
