@@ -184,7 +184,13 @@ where
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         Self::clear_error();
-        Pin::new(&mut self.ssl).poll_shutdown(cx)
+        let result = Pin::new(&mut self.ssl).poll_shutdown(cx);
+        // Each poll starts SSL_shutdown over. Once our close_notify sits in the transport's buffer,
+        // SSL only waits for the peer's, so nobody would flush that buffer. Do it here.
+        if result.is_pending() && ssl_lib::ext::waits_for_peer(self.ssl.ssl()) {
+            return Pin::new(self.ssl.get_mut()).poll_shutdown(cx);
+        }
+        result
     }
 
     fn poll_write_vectored(
@@ -326,6 +332,89 @@ mod tests {
         fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Pin::new(&mut self.io).poll_shutdown(cx)
         }
+    }
+
+    /// A transport that accepts no writes until `room` turns true.
+    struct Full {
+        io: DuplexStream,
+        room: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl AsyncRead for Full {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.io).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Full {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if !*self.room.borrow() {
+                // Busy polling is good enough for a test.
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.io).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.io).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+
+    /// Regression test: the close_notify used to get stuck in the buffer in front of the socket.
+    #[tokio::test]
+    async fn shutdown_finishes_once_a_full_buffered_transport_has_room() {
+        let (server_io, client_io) = io::duplex(1 << 20);
+        let (has_room, room) = tokio::sync::watch::channel(true);
+        let server_io = io::BufWriter::new(Full {
+            io: server_io,
+            room,
+        });
+        let mut server = SslStream::new(
+            ssl::Ssl::new(&strict_context(true).build()).unwrap(),
+            server_io,
+        )
+        .unwrap();
+        let mut client = SslStream::new(
+            ssl::Ssl::new(&strict_context(false).build()).unwrap(),
+            client_io,
+        )
+        .unwrap();
+        let (accepted, connected) = tokio::join!(server.accept(), client.connect());
+        accepted.unwrap();
+        connected.unwrap();
+
+        server.write_all(b"answer").await.unwrap();
+        server.flush().await.unwrap();
+        has_room.send(false).unwrap();
+        let closing = tokio::spawn(async move { server.shutdown().await });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!closing.is_finished());
+        has_room.send(true).unwrap();
+        // The client doesn't close its side, it just waits for EOF.
+        let mut answer = Vec::new();
+        let read = client.read_to_end(&mut answer);
+        let limit = std::time::Duration::from_secs(5);
+        tokio::time::timeout(limit, read)
+            .await
+            .expect("no end")
+            .unwrap();
+        assert_eq!(answer, b"answer");
+        closing.await.unwrap().unwrap();
     }
 
     /// Walks the 5-byte TLS record headers (content type, version, big-endian length).
