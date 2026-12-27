@@ -276,6 +276,7 @@ where
         let mut upstream_can_reuse = true;
         let mut send_error: Option<Box<Error>> = None;
         let mut upgraded = false;
+        let mut response_started = false;
 
         /* duplex mode, wait for either to complete */
         while !request_done || !response_done {
@@ -283,6 +284,7 @@ where
                 res = client_session.read_response_task(), if !response_done => {
                     match res {
                         Ok(task) => {
+                            response_started = true;
                             response_done = task.is_end();
                             if !upgraded && client_session.was_upgraded() {
                                 // upgrade can only happen once
@@ -327,6 +329,15 @@ where
                                 return Err(result.expect_err("send failure already checked via is_err() above"));
                             }
                         },
+                        // The request isn't complete yet, so the upstream has nothing to respond to.
+                        // Its read timeout starts once the request is sent. A client that stops
+                        // sending is handled by the downstream read timeout.
+                        Err(e) if e.etype() == &ReadTimedout
+                            && !request_done
+                            && !response_started
+                            && rx.is_empty() => {
+                            debug!("upstream read timeout while the request is not complete");
+                        }
                         Err(e) => {
                             // Push the error to downstream and then quit
                             // Don't care if send fails: downstream already gone
