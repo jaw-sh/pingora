@@ -28,7 +28,7 @@ use pingora_timeout::timeout;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::ready;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 use crate::protocols::http::authority::{
@@ -255,6 +255,61 @@ async fn wait_for_idle_timeout(active: &ActiveSessions, idle_timeout: Duration) 
     }
 }
 
+/// Write `data`, checking every `period` whether the client is still taking other responses and
+/// giving up once it isn't, or once `patience.longest` has passed without a full piece going out.
+async fn write_patiently(
+    writer: &mut SendStream<Bytes>,
+    data: Bytes,
+    end: bool,
+    period: Duration,
+    patience: &WritePatience,
+) -> Result<()> {
+    let mut remaining = data;
+    if remaining.is_empty() {
+        return super::write_body(writer, remaining, end, None).await;
+    }
+    let mut left_before = remaining.len();
+    // Fast path: usually there is enough window to send right away.
+    if let Some(sent) = super::reserve_and_send(writer, &mut remaining, end).now_or_never() {
+        sent?;
+        left_before = remaining.len();
+        if remaining.is_empty() {
+            return Ok(());
+        }
+    }
+    let mut piece_end = Instant::now() + patience.longest;
+    loop {
+        let before = (patience.taken.bytes)();
+        // A partial write doesn't restart the period, otherwise a client could keep us here by
+        // opening the window one byte at a time.
+        let period_end = Instant::now() + period;
+        loop {
+            let left = period_end
+                .min(piece_end)
+                .saturating_duration_since(Instant::now());
+            let sent = super::reserve_and_send(writer, &mut remaining, end);
+            match timeout(left, sent).await {
+                Ok(sent) => sent?,
+                Err(_) => break,
+            }
+            if remaining.is_empty() {
+                return Ok(());
+            }
+            if left_before - remaining.len() >= WritePatience::PIECE {
+                left_before = remaining.len();
+                piece_end = Instant::now() + patience.longest;
+            }
+        }
+        let goes_on = patience.taken.since(before);
+        if !goes_on || Instant::now() >= piece_end {
+            return Error::e_explain(
+                ErrorType::WriteTimedout,
+                format!("writing body, timeout: {period:?}, others go on: {goes_on}"),
+            );
+        }
+    }
+}
+
 use futures::task::Context;
 use futures::task::Poll;
 use std::pin::Pin;
@@ -273,6 +328,79 @@ impl Future for Idle<'_> {
             self.0.send_response.poll_reset(cx)
         }
         .map_err(|e| Error::because(ErrorType::H2Error, "downstream error while idling", e))
+    }
+}
+
+/// Lets a response write outlast the write timeout while the client is reading other responses.
+///
+/// Streams share one link, so on a slow connection a write can stall for a long time simply because
+/// other streams are ahead of it. Only response bytes count as progress. PINGs don't, since a client
+/// can keep those going without ever reading a response.
+#[derive(Clone)]
+pub struct WritePatience {
+    /// Response bytes the client has actually received, across the whole connection. Don't count
+    /// bytes when they enter a stream or socket buffer: on a slow link a full buffer can take a long
+    /// time to drain, and the connection would look idle meanwhile.
+    pub taken: ConnectionProgress,
+    /// How long a single response may take per [`Self::PIECE`].
+    pub longest: Duration,
+}
+
+impl WritePatience {
+    /// Number of bytes that [`Self::longest`] applies to.
+    pub const PIECE: usize = 64 * 1024;
+}
+
+/// Tells a slow client apart from an idle one by looking at the whole connection.
+#[derive(Clone)]
+pub struct ConnectionProgress {
+    /// Total bytes moved on the connection so far, over all streams. `None` means unknown and is
+    /// treated as no progress.
+    pub bytes: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
+    /// Bytes that have to move within one timeout for the connection to count as active.
+    pub minimum: u64,
+}
+
+impl ConnectionProgress {
+    /// Whether at least `minimum` bytes have moved since [`Self::bytes`] returned `before`.
+    fn since(&self, before: Option<u64>) -> bool {
+        match (before, (self.bytes)()) {
+            (Some(before), Some(now)) => now.saturating_sub(before) >= self.minimum,
+            _ => false,
+        }
+    }
+}
+
+/// Lets a request body read outlast the read timeout while the client is sending other bodies.
+#[derive(Clone)]
+pub struct ReadPatience {
+    /// Bytes received on the connection.
+    pub progress: ConnectionProgress,
+    /// Upper limit on the gap between two DATA frames of this body.
+    pub longest: Duration,
+    /// The upstream receiving the body may have a shorter timeout than we do. To keep it from giving
+    /// up, a few bytes are held back and handed out one at a time at this interval. Only done for
+    /// bodies with a `Content-Length`, where the receiver knows that more is coming.
+    pub trickle: Duration,
+}
+
+/// Number of bytes to hold back for [`ReadPatience::trickle`].
+const HELD_BACK: usize = 128;
+
+enum NextData {
+    Frame(Option<Result<Bytes, h2::Error>>),
+    /// No data for a while, but the client is busy with other streams.
+    Trickle,
+}
+
+/// Reports how much of the request body has been received but not read yet, which is useful for
+/// sizing the connection window. Drop it before the session: the stream isn't reset on drop while
+/// this handle is alive.
+pub struct RequestBodyBacklog(h2::FlowControl);
+
+impl RequestBodyBacklog {
+    pub fn bytes(&self) -> usize {
+        self.0.used_capacity()
     }
 }
 
@@ -299,6 +427,16 @@ pub struct HttpSession {
     /// The timeout is reset on every write. This is not a timeout on the overall duration of the
     /// response.
     pub write_timeout: Option<Duration>,
+    // When set, writes may outlast the write timeout
+    write_patience: Option<WritePatience>,
+    // When set, body reads may outlast the read timeout
+    read_patience: Option<ReadPatience>,
+    // When the current wait for a DATA frame started
+    silent_since: Option<Instant>,
+    // Body bytes received but not returned to the caller yet
+    held: Bytes,
+    // Body bytes still to come according to Content-Length
+    body_left: Option<usize>,
     // How long to wait for the next piece of the request body
     read_timeout: Option<Duration>,
     // How long to wait when draining (discarding) request body
@@ -513,6 +651,11 @@ impl HttpSession {
             return Ok(Some(H2Accept::Rejected));
         }
 
+        let body_left = request_header
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|length| length.to_str().ok()?.parse().ok());
+
         Ok(Some(H2Accept::Session(HttpSession {
             request_header,
             request_body_reader,
@@ -525,6 +668,11 @@ impl HttpSession {
             retry_buffer: None,
             digest,
             write_timeout: None,
+            write_patience: None,
+            read_patience: None,
+            silent_since: None,
+            held: Bytes::new(),
+            body_left,
             read_timeout: Some(DEFAULT_READ_TIMEOUT),
             total_drain_timeout: None,
         })))
@@ -546,39 +694,138 @@ impl HttpSession {
         &mut self.request_header
     }
 
+    /// See [`RequestBodyBacklog`].
+    pub fn request_body_backlog(&mut self) -> RequestBodyBacklog {
+        RequestBodyBacklog(self.request_body_reader.flow_control().clone())
+    }
+
     /// Read request body bytes. `None` when there is no more body to read.
     ///
     /// Fails with [`ErrorType::ReadTimedout`] when the client sends nothing for the read timeout.
     /// The stream stays usable, so that an error response can still be sent on it.
     pub async fn read_body_bytes(&mut self) -> Result<Option<Bytes>> {
-        let read = self.request_body_reader.data();
-        let data = match self.read_timeout {
-            Some(t) => match timeout(t, read).await {
-                Ok(data) => data,
-                Err(_) => {
-                    return Error::e_explain(
-                        ErrorType::ReadTimedout,
-                        format!("reading body, timeout: {t:?}"),
-                    )
+        let data = loop {
+            // `wait_for_body` may have buffered more than we want to hold back.
+            if self.held.len() > self.hold_back() {
+                break self.hand_out(Bytes::new());
+            }
+            match self.next_data().await? {
+                NextData::Trickle => break self.held.split_to(1),
+                NextData::Frame(None) if self.held.is_empty() => return Ok(None),
+                NextData::Frame(None) => break std::mem::take(&mut self.held),
+                NextData::Frame(Some(data)) => {
+                    let data = self.receive(data)?;
+                    let empty = data.is_empty();
+                    let data = self.hand_out(data);
+                    if !data.is_empty() || empty {
+                        break data;
+                    }
                 }
-            },
-            None => read.await,
+            }
         };
-        let data = data.transpose().or_err(
+        self.body_read += data.len();
+        if let Some(buffer) = self.retry_buffer.as_mut() {
+            buffer.write_to_buffer(&data);
+        }
+        Ok(Some(data))
+    }
+
+    /// Wait for the first bytes of the request body, or its end, subject to the read timeout.
+    ///
+    /// The data is kept for [`Self::read_body_bytes`]. Call this before connecting to the upstream
+    /// so that it isn't left waiting while the client is busy with other streams.
+    pub async fn wait_for_body(&mut self) -> Result<()> {
+        while self.held.is_empty() && !self.request_body_reader.is_end_stream() {
+            let NextData::Frame(Some(data)) = self.next_data().await? else {
+                break;
+            };
+            self.held = self.receive(data)?;
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self, data: Result<Bytes, h2::Error>) -> Result<Bytes> {
+        let data = data.or_err(
             ErrorType::ReadError,
             "while reading downstream request body",
         )?;
-        if let Some(data) = data.as_ref() {
-            self.body_read += data.len();
-            if let Some(buffer) = self.retry_buffer.as_mut() {
-                buffer.write_to_buffer(data);
-            }
-            let _ = self
-                .request_body_reader
-                .flow_control()
-                .release_capacity(data.len());
+        self.silent_since = None;
+        if let Some(left) = self.body_left.as_mut() {
+            *left = left.saturating_sub(data.len());
         }
+        let _ = self
+            .request_body_reader
+            .flow_control()
+            .release_capacity(data.len());
         Ok(data)
+    }
+
+    /// Number of received bytes to keep back for now.
+    fn hold_back(&self) -> usize {
+        match self.body_left {
+            Some(1..) if self.read_patience.is_some() => HELD_BACK,
+            _ => 0,
+        }
+    }
+
+    /// Append `data` to the held bytes and return everything except what stays held back.
+    fn hand_out(&mut self, data: Bytes) -> Bytes {
+        let mut all = if self.held.is_empty() {
+            data
+        } else if data.is_empty() {
+            std::mem::take(&mut self.held)
+        } else {
+            [&self.held[..], &data[..]].concat().into()
+        };
+        self.held = all.split_off(all.len().saturating_sub(self.hold_back()));
+        all
+    }
+
+    /// Wait for the next DATA frame or the end of the body, subject to the read timeout.
+    async fn next_data(&mut self) -> Result<NextData> {
+        let Some(period) = self.read_timeout else {
+            return Ok(NextData::Frame(self.request_body_reader.data().await));
+        };
+        // Fast path: usually data is already there.
+        if let Some(data) = self.request_body_reader.data().now_or_never() {
+            return Ok(NextData::Frame(data));
+        }
+        let started = *self.silent_since.get_or_insert_with(Instant::now);
+        let longest = self
+            .read_patience
+            .as_ref()
+            .map_or(Duration::ZERO, |patience| patience.longest);
+        loop {
+            let patience = self.read_patience.as_ref();
+            let before = patience.and_then(|patience| (patience.progress.bytes)());
+            let trickle = patience
+                .map(|patience| patience.trickle)
+                .filter(|_| !self.held.is_empty())
+                .filter(|trickle| *trickle < period);
+            if let Some(trickle) = trickle {
+                if let Ok(data) = timeout(trickle, self.request_body_reader.data()).await {
+                    return Ok(NextData::Frame(data));
+                }
+                if started.elapsed() < longest && self.sends_others(before) {
+                    return Ok(NextData::Trickle);
+                }
+            }
+            let left = period - trickle.unwrap_or_default();
+            if let Ok(data) = timeout(left, self.request_body_reader.data()).await {
+                return Ok(NextData::Frame(data));
+            }
+            if started.elapsed() >= longest || !self.sends_others(before) {
+                return Error::e_explain(
+                    ErrorType::ReadTimedout,
+                    format!("reading body, timeout: {period:?}"),
+                );
+            }
+        }
+    }
+
+    fn sends_others(&self, before: Option<u64>) -> bool {
+        let patience = self.read_patience.as_ref();
+        patience.is_some_and(|patience| patience.progress.since(before))
     }
 
     #[doc(hidden)]
@@ -636,6 +883,12 @@ impl HttpSession {
         self.read_timeout = timeout;
     }
 
+    /// Let request body reads outlast the read timeout while the connection makes progress. See
+    /// [`ReadPatience`].
+    pub fn set_read_patience(&mut self, patience: Option<ReadPatience>) {
+        self.read_patience = patience;
+    }
+
     /// Get the read timeout.
     pub fn get_read_timeout(&self) -> Option<Duration> {
         self.read_timeout
@@ -645,6 +898,12 @@ impl HttpSession {
     /// to write to the stream after `timeout`.
     pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
         self.write_timeout = timeout;
+    }
+
+    /// Let response writes outlast the write timeout while the client reads other responses. See
+    /// [`WritePatience`]. Without it, the timeout covers each [`Self::write_body`] call as a whole.
+    pub fn set_write_patience(&mut self, patience: Option<WritePatience>) {
+        self.write_patience = patience;
     }
 
     /// Get the write timeout.
@@ -737,6 +996,8 @@ impl HttpSession {
     /// Write response body to the client. See [Self::write_response_header] for how to use `end`.
     pub async fn write_body(&mut self, data: Bytes, end: bool) -> Result<()> {
         match self.write_timeout {
+            // `do_write_body` applies the timeout.
+            Some(_) if self.write_patience.is_some() => self.do_write_body(data, end).await,
             Some(t) => match timeout(t, self.do_write_body(data, end)).await {
                 Ok(res) => res,
                 Err(_) => Error::e_explain(
@@ -757,14 +1018,18 @@ impl HttpSession {
         }
         let Some(writer) = self.send_response_body.as_mut() else {
             return Err(Error::explain(
-                ErrorType::H2Error,
+                ErrorType::InternalError,
                 "try to send body before header is sent",
             ));
         };
         let data_len = data.len();
-        super::write_body(writer, data, end, self.write_timeout)
-            .await
-            .map_err(|e| e.into_down())?;
+        match (self.write_timeout, &self.write_patience) {
+            (Some(period), Some(patience)) => {
+                write_patiently(writer, data, end, period, patience).await
+            }
+            (write_timeout, _) => super::write_body(writer, data, end, write_timeout).await,
+        }
+        .map_err(|e| e.into_down())?;
         self.body_sent += data_len;
         self.ended = self.ended || end;
         Ok(())
@@ -778,7 +1043,7 @@ impl HttpSession {
         }
         let Some(writer) = self.send_response_body.as_mut() else {
             return Err(Error::explain(
-                ErrorType::H2Error,
+                ErrorType::InternalError,
                 "try to send trailers before header is sent",
             ));
         };
@@ -945,12 +1210,13 @@ impl HttpSession {
     pub fn is_body_done(&self) -> bool {
         // Check no body in request
         // Also check we hit end of stream
-        self.is_body_empty() || self.request_body_reader.is_end_stream()
+        self.is_body_empty() || self.held.is_empty() && self.request_body_reader.is_end_stream()
     }
 
     /// Whether there is any body to read. true means there no body in request.
     pub fn is_body_empty(&self) -> bool {
         self.body_read == 0
+            && self.held.is_empty()
             && (self.request_body_reader.is_end_stream()
                 || self
                     .request_header
@@ -1073,6 +1339,7 @@ mod test {
     use h2::client::ResponseFuture;
     use h2::frame::{Frame, Headers, Pseudo, Reset, Settings};
     use http::{HeaderValue, Method, Request, Uri};
+    use std::sync::atomic::AtomicU64;
     use tokio::io::{duplex, AsyncWriteExt, DuplexStream};
     use tokio::sync::oneshot;
     use tokio_stream::StreamExt;
@@ -1324,6 +1591,220 @@ mod test {
             .await
             .unwrap();
         assert_eq!(reset, h2::Reason::NO_ERROR);
+    }
+
+    /// A response to a client with a 10-byte window, plus the counter that stands in for the bytes
+    /// taken on the whole connection.
+    async fn stalled_answer(longest: Duration) -> (HttpSession, Arc<AtomicU64>, h2::RecvStream) {
+        let (client, server) = duplex(65536);
+        let mut settings = h2::client::Builder::new();
+        settings.initial_window_size(10);
+        let (h2, connection) = settings.handshake::<_, Bytes>(client).await.unwrap();
+        tokio::spawn(connection);
+        let request = Request::get("https://authority.example/").body(()).unwrap();
+        let mut h2 = h2.ready().await.unwrap();
+        let (response, _) = h2.send_request(request, true).unwrap();
+
+        let mut connection = handshake(Box::new(server), None).await.unwrap();
+        let accepted = HttpSession::from_h2_conn(&mut connection, Arc::new(Digest::default()));
+        let Ok(Some(H2Accept::Session(mut session))) = accepted.await else {
+            panic!("expected a session");
+        };
+        tokio::spawn(async move {
+            let _h2 = h2;
+            while let Some(Ok(_)) = connection.accept().await {}
+        });
+        let written = Arc::new(AtomicU64::new(0));
+        session.set_write_timeout(Some(Duration::from_millis(100)));
+        let taken = Arc::clone(&written);
+        session.set_write_patience(Some(WritePatience {
+            taken: ConnectionProgress {
+                bytes: Arc::new(move || Some(taken.load(Ordering::Relaxed))),
+                minimum: 100,
+            },
+            longest,
+        }));
+        let header = ResponseHeader::build(200, None).unwrap();
+        session
+            .write_response_header(Box::new(header), false)
+            .unwrap();
+        let body = response.await.unwrap().into_body();
+        (session, written, body)
+    }
+
+    #[tokio::test]
+    async fn test_write_waits_while_other_answers_are_taken() {
+        let (mut session, taken, mut body) = stalled_answer(Duration::from_secs(60)).await;
+        let write = tokio::spawn(async move {
+            session
+                .write_body(Bytes::from(vec![b'x'; 1000]), true)
+                .await
+        });
+        // Other streams keep moving more than 100 bytes per timeout while this one is stuck for
+        // five timeouts.
+        for _ in 0..10 {
+            taken.fetch_add(200, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!write.is_finished());
+        let mut received = 0;
+        while let Some(data) = body.data().await {
+            let data = data.unwrap();
+            received += data.len();
+            body.flow_control().release_capacity(data.len()).unwrap();
+        }
+        write.await.unwrap().unwrap();
+        assert_eq!(received, 1000);
+    }
+
+    #[tokio::test]
+    async fn test_write_does_not_wait_forever() {
+        let (mut session, taken, _body) = stalled_answer(Duration::from_millis(500)).await;
+        let others = tokio::spawn(async move {
+            loop {
+                taken.fetch_add(200, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let started = Instant::now();
+        let write = session.write_body(Bytes::from(vec![b'x'; 1000]), true);
+        assert_eq!(write.await.unwrap_err().etype(), &ErrorType::WriteTimedout);
+        assert!((500..800).contains(&started.elapsed().as_millis()));
+        others.abort();
+    }
+
+    #[tokio::test]
+    async fn test_write_ends_when_hardly_anything_is_taken() {
+        let (mut session, taken, _body) = stalled_answer(Duration::from_secs(60)).await;
+        let started = Instant::now();
+        taken.fetch_add(60, Ordering::Relaxed);
+        let write = session.write_body(Bytes::from(vec![b'x'; 1000]), true);
+        let error = write.await.unwrap_err();
+        assert_eq!(error.etype(), &ErrorType::WriteTimedout);
+        assert_eq!(error.esource(), &pingora_error::ErrorSource::Downstream);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn test_read_waits_while_the_connection_moves() {
+        let (mut session, _response, mut body) = unfinished_upload().await;
+        let sent = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&sent);
+        session.set_read_timeout(Some(Duration::from_millis(100)));
+        let progress = ConnectionProgress {
+            bytes: Arc::new(move || Some(count.load(Ordering::Relaxed) as u64)),
+            minimum: 100,
+        };
+        session.set_read_patience(Some(ReadPatience {
+            progress,
+            longest: Duration::from_millis(700),
+            trickle: Duration::from_secs(1),
+        }));
+        let others = tokio::spawn(async move {
+            loop {
+                sent.fetch_add(200, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let late = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            body.send_data(Bytes::from_static(b"late"), false).unwrap();
+            body
+        });
+        let data = session.read_body_bytes().await.unwrap();
+        assert_eq!(data.as_deref(), Some(&b"late"[..]));
+        let _body = late.await.unwrap();
+
+        // But not forever.
+        let started = Instant::now();
+        let error = session.read_body_bytes().await.unwrap_err();
+        assert_eq!(error.etype(), &ErrorType::ReadTimedout);
+        assert!(started.elapsed() >= Duration::from_millis(700));
+
+        // And not once the rest of the connection goes quiet either.
+        others.abort();
+        let _ = others.await;
+        let started = Instant::now();
+        let error = session.read_body_bytes().await.unwrap_err();
+        assert_eq!(error.etype(), &ErrorType::ReadTimedout);
+        assert!(started.elapsed() < Duration::from_millis(400));
+    }
+
+    /// An upload waiting behind another one still feeds its reader now and then.
+    #[tokio::test]
+    async fn test_a_waiting_body_trickles_to_its_reader() {
+        let (mut session, _response, mut body) = unfinished_upload().await;
+        session.body_left = Some(2000);
+        session.set_read_timeout(Some(Duration::from_millis(400)));
+        let clock = Instant::now();
+        session.set_read_patience(Some(ReadPatience {
+            progress: ConnectionProgress {
+                bytes: Arc::new(move || Some(clock.elapsed().as_millis() as u64)),
+                minimum: 20,
+            },
+            longest: Duration::from_secs(60),
+            trickle: Duration::from_millis(50),
+        }));
+        let sent: Vec<u8> = (0..2000).map(|n| n as u8).collect();
+        let first = Bytes::copy_from_slice(&sent[..1000]);
+        body.send_data(first, false).unwrap();
+        session.wait_for_body().await.unwrap();
+        assert!(!session.is_body_empty() && !session.is_body_done());
+        assert_eq!(session.body_bytes_read(), 0);
+
+        let mut read = session.read_body_bytes().await.unwrap().unwrap().to_vec();
+        assert_eq!(read.len(), 1000 - HELD_BACK);
+        for _ in 0..3 {
+            let byte = session.read_body_bytes().await.unwrap().unwrap();
+            assert_eq!(byte.len(), 1);
+            read.extend(byte);
+        }
+        assert!(clock.elapsed() >= Duration::from_millis(150));
+        let rest = Bytes::copy_from_slice(&sent[1000..]);
+        body.send_data(rest, true).unwrap();
+        while let Some(data) = session.read_body_bytes().await.unwrap() {
+            read.extend(data);
+        }
+        assert!(session.is_body_done());
+        assert!(read == sent, "{} bytes", read.len());
+        assert_eq!(session.body_bytes_read(), 2000);
+    }
+
+    #[tokio::test]
+    async fn test_a_trickle_does_not_prolong_the_silence() {
+        let (mut session, _response, mut body) = unfinished_upload().await;
+        session.body_left = Some(2000);
+        session.set_read_timeout(Some(Duration::from_millis(100)));
+        let clock = Instant::now();
+        session.set_read_patience(Some(ReadPatience {
+            progress: ConnectionProgress {
+                bytes: Arc::new(move || Some(clock.elapsed().as_millis() as u64)),
+                minimum: 20,
+            },
+            longest: Duration::from_millis(500),
+            trickle: Duration::from_millis(50),
+        }));
+        body.send_data(Bytes::from(vec![b'x'; 1000]), false)
+            .unwrap();
+        let mut trickled = 0;
+        let error = loop {
+            match session.read_body_bytes().await {
+                Ok(data) => trickled += usize::from(data.unwrap().len() == 1),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.etype(), &ErrorType::ReadTimedout);
+        assert!((5..=10).contains(&trickled), "{trickled}");
+        assert!((500..900).contains(&clock.elapsed().as_millis()));
+    }
+
+    #[tokio::test]
+    async fn test_a_misordered_write_is_no_h2_error() {
+        let (mut session, _response, _body) = unfinished_upload().await;
+        let error = session.write_body(Bytes::from_static(b"x"), true).await;
+        assert_eq!(error.unwrap_err().etype(), &ErrorType::InternalError);
+        let error = session.write_trailers(HeaderMap::new());
+        assert_eq!(error.unwrap_err().etype(), &ErrorType::InternalError);
     }
 
     #[tokio::test]
